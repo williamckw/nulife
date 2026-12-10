@@ -119,6 +119,61 @@ function nlCaptureConstraints(){
  return {video:mode==='Audio'?false:nlVideo?{deviceId:{exact:nlVideo}}:{facingMode:{ideal:'environment'}},audio:mode==='Photo'?false:nlAudio?{deviceId:{exact:nlAudio}}:true};
 }
 
+
+/* Transfer scheduler: device-specific adapters must implement actual authenticated media retrieval.
+   No generic BLE file transfer protocol is assumed. */
+let nlSyncMode='Manual',nlSyncMinutes=5,nlSyncTimer=null,nlSyncRunning=false,nlSyncMessage='No compatible media adapter connected.',nlSyncLast=null;
+const nlMediaAdapters=new Map();
+try{const p=JSON.parse(localStorage.getItem('nulife-transfer')||'{}');if(['Manual','Automatic'].includes(p.mode))nlSyncMode=p.mode;if([1,5,10,15,30,60].includes(p.minutes))nlSyncMinutes=p.minutes}catch{}
+function nlTransferView(){
+ return '<div class="card"><div class="section-head"><h3>Bluetooth media transfer</h3><span class="meta-pill">Bluetooth only</span></div>'+
+ '<label>Transfer mode <select onchange="nlTransferSetting(this.value,nlSyncMinutes)">'+['Manual','Automatic'].map(x=>'<option '+(x===nlSyncMode?'selected':'')+'>'+x+'</option>').join('')+'</select></label>'+
+ '<label>Automatic interval <select onchange="nlTransferSetting(nlSyncMode,Number(this.value))">'+[1,5,10,15,30,60].map(x=>'<option value="'+x+'" '+(x===nlSyncMinutes?'selected':'')+'>'+x+' minutes</option>').join('')+'</select></label>'+
+ '<div class="row"><button class="primary" onclick="nlSyncNow()" '+(nlSyncRunning?'disabled':'')+'>Sync now</button></div><p role="status">'+esc(nlSyncMessage)+'</p><p>Last successful sync: '+esc(nlSyncLast||'None')+'</p>'+
+ '<p>Automatic checks run only while this web page is open; background timers may be throttled. Actual media retrieval needs a compatible device adapter. No Wi-Fi fallback.</p></div>'+
+ '<div class="card"><h3>DJI devices</h3><p>DJI camera file transfer is not connected. A supported model-specific SDK or documented protocol is required. Export media via DJI Mimo, USB or SD card and import it below.</p><label>Import existing recordings <input type="file" accept="image/*,video/*,audio/*" multiple onchange="nlImportMedia(this.files)"></label><p>Files are stored locally in this browser.</p></div>';
+}
+function nlTransferSetting(mode,minutes){
+ if(!['Manual','Automatic'].includes(mode)||![1,5,10,15,30,60].includes(minutes))return;
+ nlSyncMode=mode;nlSyncMinutes=minutes;
+ try{localStorage.setItem('nulife-transfer',JSON.stringify({mode,minutes}))}catch{}
+ nlSchedule();nlRefresh();
+}
+function nlSchedule(){
+ clearInterval(nlSyncTimer);nlSyncTimer=null;
+ if(nlSyncMode==='Automatic')nlSyncTimer=setInterval(()=>nlSyncNow(),nlSyncMinutes*60000);
+}
+async function nlSyncNow(){
+ if(nlSyncRunning||nlDeviceBusy||busy)return;
+ const eligible=nlDevices.filter(x=>x.device.gatt?.connected&&nlMediaAdapters.has(x.device.id));
+ if(!eligible.length){nlSyncMessage='No connected accessory with a supported Bluetooth media protocol. Connection alone cannot retrieve recordings.';nlRefresh();return}
+ nlSyncRunning=true;nlDeviceBusy=true;nlSyncMessage='Checking connected media devices…';nlRefresh();
+ try{
+  let count=0;
+  for(const entry of eligible){
+   const files=await nlMediaAdapters.get(entry.device.id).fetchNewMedia(entry.device);
+   for(const file of files){if(!(file.blob instanceof Blob)||! /^(image|audio|video)\//.test(file.blob.type))throw new Error('Invalid media from adapter');await nlStoreImported(file.blob,file.name||'Bluetooth memory');count++}
+  }
+  nlSyncLast=new Date().toLocaleString();nlSyncMessage=count+' new file(s) received.';
+ }catch(e){nlSyncMessage='Transfer failed: '+e.message}
+ finally{nlSyncRunning=false;nlDeviceBusy=false;nlRefresh()}
+}
+function nlStoreImported(blob,title){
+ return new Promise((resolve,reject)=>{
+  if(!db){reject(new Error('Local storage not ready'));return}
+  const tx=db.transaction('memories','readwrite');
+  tx.objectStore('memories').put({id:Date.now()+Math.random(),title,blob,desc:new Date().toLocaleString()});
+  tx.oncomplete=resolve;tx.onerror=()=>reject(new Error('Local storage write failed'));tx.onabort=()=>reject(new Error('Storage transaction aborted'));
+ });
+}
+async function nlImportMedia(files){
+ if(nlSyncRunning||nlDeviceBusy||busy)return;
+ const selected=Array.from(files||[]);nlDeviceBusy=true;let count=0;
+ try{for(const file of selected){if(!/^(image|audio|video)\//.test(file.type))continue;await nlStoreImported(file,file.name);count++}nlSyncMessage=count+' file(s) imported locally (not Bluetooth transferred).'}
+ catch(e){nlSyncMessage='Imported '+count+' file(s); '+e.message}
+ finally{nlDeviceBusy=false;if(db)load();nlRefresh()}
+}
+
 const request=indexedDB.open('nulife-local',1);
 request.onupgradeneeded=()=>request.result.createObjectStore('memories',{keyPath:'id'});
 request.onsuccess=()=>{db=request.result;load()};
@@ -137,7 +192,7 @@ if(page==='Timeline')h='<h1>Your timeline.</h1><h2>Your recordings</h2>'+list(it
 if(page==='Life Journal')h='<h1>Every day has a story.</h1><div class="row">'+['Daily','Weekly','Monthly'].map(x=>'<button class="'+(period===x?'active':'')+'" onclick="period=\''+x+'\';render()">'+x+'</button>').join('')+'</div><div class="card" style="margin-top:16px"><span class="tag">'+period+' · Sample journal</span><h2>'+({Daily:'A day of meaningful progress',Weekly:'A week of ideas and growth',Monthly:'A month worth remembering'})[period]+'</h2><p>This illustrative journal highlights system development, client conversations and personal time. Automatic journal generation requires cloud AI.</p></div>';
 if(page==='Find Anything'||page==='AI Assistant')h='<h1>'+(page==='Find Anything'?'Find anything.':'Ask NuLife.')+'</h1><p>Local keyword search only; no visual analysis or live AI yet.</p><div class="row"><input id="q" aria-label="Search memories" placeholder="Search: blue folder, meeting…" onkeydown="if(event.key===\'Enter\')search()"><button class="primary" onclick="search()">Search</button></div><div id="results" style="margin-top:18px"></div>';
 if(page==='Tasks')h='<h1>Action items.</h1><p>Sample tasks</p>'+['Prepare revised quotation','Review project requirements','Follow up with client'].map((t,i)=>'<div class="card"><label><input type="checkbox" '+(tasks[i]?'checked':'')+' onchange="tasks['+i+']=this.checked;localStorage.setItem(\'nulife-tasks\',JSON.stringify(tasks))"> '+t+'</label></div>').join('');
-if(page==='Devices')h=nlDeviceView();
+if(page==='Devices')h=nlDeviceView()+nlTransferView();
 if(page==='Storage')h='<h1>Storage & memory.</h1>'+card('Local browser media',(items.reduce((a,e)=>a+(e.blob?.size||0),0)/1e6).toFixed(2)+' MB · IndexedDB')+card('Cloud storage','Not connected')+card('Retention','Local media remains until deleted or browser data is cleared; no automatic deletion yet.');
 if(page==='Settings')h='<h1>Make it yours.</h1><div class="card"><label>Proposed AI server URL <input id="api" placeholder="https://ai.example.com" value="'+esc(localStorage.getItem('nulife-api')||'')+'"></label><button onclick="localStorage.setItem(\'nulife-api\',document.getElementById(\'api\').value);alert(\'Preference saved locally. No backend connection yet.\')">Save preference</button><p>Self-hosted Qwen, Whisper and vision workers are planned. No credentials or recording uploads are sent by this demo.</p></div>';$('view').innerHTML=h}
 function search(){urls.forEach(u=>URL.revokeObjectURL(u));urls=[];const q=$('q').value.toLowerCase().trim();$('results').innerHTML=q?list([...items,...samples].filter(e=>(e.title+' '+e.desc).toLowerCase().includes(q))):'<p>Enter a search term.</p>'}
@@ -145,4 +200,4 @@ function lock(v){busy=v;['mode','enable','start','label'].forEach(id=>{if($(id))
 async function openCamera(){if(busy)return false;lock(true);try{stopStream();stream=await navigator.mediaDevices.getUserMedia(nlCaptureConstraints());$('preview').srcObject=stream;$('status').textContent='Device enabled';return true}catch(e){$('status').textContent='Unable to access device: '+e.message;return false}finally{lock(false)}}
 async function capture(){if(busy)return;if(!stream&&!(await openCamera()))return;if(!stream)return;const title=$('label').value.trim()||mode+' memory';if(mode==='Photo'){const v=$('preview');if(!v.videoWidth){$('status').textContent='Wait for camera preview.';return}lock(true);const c=document.createElement('canvas');c.width=v.videoWidth;c.height=v.videoHeight;c.getContext('2d').drawImage(v,0,0);c.toBlob(b=>{stopStream();lock(false);if(b)save(b,title)},'image/jpeg',.85);return}try{const chunks=[];const capturedMode=mode;rec=new MediaRecorder(stream);const current=rec;current.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)};current.onstop=()=>{const blob=new Blob(chunks,{type:current.mimeType||(capturedMode==='Audio'?'audio/webm':'video/webm')});stopStream();rec=null;lock(false);if(blob.size)save(blob,title);else $('status').textContent='No media captured.'};current.onerror=()=>{stopStream();rec=null;lock(false);$('status').textContent='Recording failed.'};current.start(1000);lock(true);$('status').textContent='Recording…'}catch(e){stopStream();lock(false);$('status').textContent=e.message}}
 function finish(){if(rec&&rec.state==='recording')rec.stop();else if(!busy){stopStream();$('status').textContent='Stopped'}}
-window.addEventListener('pagehide',stopStream);render();
+window.addEventListener('pagehide',stopStream);nlSchedule();render();
